@@ -12,7 +12,16 @@ import flet as ft
 
 from dialogs import open_create_dialog as show_create_dialog
 from dialogs import open_edit_dialog as show_edit_dialog
-from services.avd_service import AvdInfo, AvdService, DeviceInfo, EnvironmentStatus, BinaryStatus
+from services.avd_service import (
+    AvdInfo,
+    AvdService,
+    DeviceInfo,
+    EnvironmentStatus,
+    BinaryStatus,
+    deserialize_environment_status,
+    environment_cache_signature,
+    serialize_environment_status,
+)
 from services.config_store import ConfigStore
 from services.process_runner import ProcessRunner
 from services.sdk_paths import AndroidSdkPaths
@@ -21,10 +30,6 @@ from views import build_dashboard_view
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / ".avd-manager.json"
-CACHE_TTL_SECONDS = 600
-AVD_LIST_CACHE_TTL_SECONDS = 5
-
-
 def border_all(width: float, color: str) -> ft.Border:
     side = ft.BorderSide(width=width, color=color)
     return ft.Border(top=side, right=side, bottom=side, left=side)
@@ -41,7 +46,7 @@ class FletAvdApp:
         self.avd_service = AvdService(self.runner)
 
         self.avd_items: list[AvdInfo] = []
-        self.emulator_process: subprocess.Popen | None = None
+        self.emulator_processes: dict[str, subprocess.Popen] = {}
         self.log_expanded = bool(self.config.get("log_expanded", False))
         self.active_dialog: ft.AlertDialog | None = None
         self.refresh_target_name: str | None = None
@@ -50,8 +55,9 @@ class FletAvdApp:
         self.deleting_avd_names: set[str] = set()
         self.create_dialog_state: dict[str, object] | None = None
         self.env_status: EnvironmentStatus | None = None
+        self.env_status_from_cache = False
         self.boot_status = "checking"
-        self.last_validation_signature: tuple[str, str, str, str] | None = None
+        self.last_validation_signature: str | None = None
         self.last_validation_deep = False
         self.images_cache: dict[tuple[str, str], list[str]] = {}
         self.devices_cache: dict[tuple[str, str], list[DeviceInfo]] = {}
@@ -272,6 +278,12 @@ class FletAvdApp:
 
     def _on_path_fields_changed(self, _event=None) -> None:
         self.last_validation_signature = None
+        self.env_status = None
+        self.env_status_from_cache = False
+        self.images_cache.clear()
+        self.devices_cache.clear()
+        self.images_cache_time.clear()
+        self.devices_cache_time.clear()
         self.invalidate_avd_cache()
 
     def _images_cache_key(self) -> tuple[str, str]:
@@ -283,6 +295,67 @@ class FletAvdApp:
     def _avd_list_cache_key(self) -> tuple[str, str]:
         return (self.sdk_root_field.value.strip(), self.emulator_path_field.value.strip())
 
+    def _environment_cache_signature(self) -> str:
+        return environment_cache_signature(
+            self.sdk_root_field.value.strip(),
+            self.emulator_path_field.value.strip(),
+            self.avdmanager_path_field.value.strip(),
+            self.sdkmanager_path_field.value.strip(),
+            platform.system(),
+        )
+
+    def _cached_environment_status(self) -> EnvironmentStatus | None:
+        raw_cache = self.config.get("environment_cache", {})
+        if not isinstance(raw_cache, dict):
+            return None
+        status = deserialize_environment_status(raw_cache.get(self._environment_cache_signature()))
+        if status:
+            status.summary = "Entorno listo (cacheado)." if status.is_ready else status.summary
+        return status
+
+    @staticmethod
+    def _serialize_avd_items(items: list[AvdInfo]) -> list[dict[str, object]]:
+        return [
+            {
+                "name": item.name,
+                "status": item.status,
+                "config_path": str(item.config_path) if item.config_path else None,
+                "ram_mb": item.ram_mb,
+                "heap_mb": item.heap_mb,
+                "data_partition": item.data_partition,
+                "image_label": item.image_label,
+                "device_name": item.device_name,
+            }
+            for item in items
+        ]
+
+    @staticmethod
+    def _deserialize_avd_items(items: object) -> list[AvdInfo]:
+        if not isinstance(items, list):
+            return []
+        parsed: list[AvdInfo] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()
+            if not name:
+                continue
+            config_path = item.get("config_path")
+            parsed.append(
+                AvdInfo(
+                    name=name,
+                    status=str(item.get("status", "Stopped")),
+                    config_path=Path(str(config_path)) if config_path else None,
+                    is_running=False,
+                    ram_mb=str(item.get("ram_mb")) if item.get("ram_mb") is not None else None,
+                    heap_mb=str(item.get("heap_mb")) if item.get("heap_mb") is not None else None,
+                    data_partition=str(item.get("data_partition")) if item.get("data_partition") is not None else None,
+                    image_label=str(item.get("image_label")) if item.get("image_label") is not None else None,
+                    device_name=str(item.get("device_name")) if item.get("device_name") is not None else None,
+                )
+            )
+        return parsed
+
     @staticmethod
     def _format_loaded_at(timestamp: float | None) -> str:
         if not timestamp:
@@ -290,8 +363,6 @@ class FletAvdApp:
         return f"Última carga: {time.strftime('%H:%M:%S', time.localtime(timestamp))}"
 
     def _load_persisted_caches(self) -> None:
-        now = time.time()
-
         raw_images_cache = self.config.get("images_cache", {})
         if isinstance(raw_images_cache, dict):
             for cache_key, payload in raw_images_cache.items():
@@ -299,7 +370,7 @@ class FletAvdApp:
                     continue
                 loaded_at = float(payload.get("loaded_at", 0) or 0)
                 items = payload.get("items", [])
-                if now - loaded_at > CACHE_TTL_SECONDS or not isinstance(items, list):
+                if not isinstance(items, list):
                     continue
                 sdk_root, sdkmanager_path = cache_key.split("|", 1) if "|" in cache_key else (cache_key, "")
                 self.images_cache[(sdk_root, sdkmanager_path)] = [str(item) for item in items]
@@ -312,7 +383,7 @@ class FletAvdApp:
                     continue
                 loaded_at = float(payload.get("loaded_at", 0) or 0)
                 items = payload.get("items", [])
-                if now - loaded_at > CACHE_TTL_SECONDS or not isinstance(items, list):
+                if not isinstance(items, list):
                     continue
                 sdk_root, avdmanager_path = cache_key.split("|", 1) if "|" in cache_key else (cache_key, "")
                 parsed: list[DeviceInfo] = []
@@ -330,29 +401,61 @@ class FletAvdApp:
                 self.devices_cache[(sdk_root, avdmanager_path)] = parsed
                 self.devices_cache_time[(sdk_root, avdmanager_path)] = loaded_at
 
+        raw_avd_list_cache = self.config.get("avd_list_cache", {})
+        if isinstance(raw_avd_list_cache, dict):
+            for cache_key, payload in raw_avd_list_cache.items():
+                if not isinstance(cache_key, str) or not isinstance(payload, dict):
+                    continue
+                loaded_at = float(payload.get("loaded_at", 0) or 0)
+                items = self._deserialize_avd_items(payload.get("items", []))
+                if not items:
+                    continue
+                sdk_root, emulator_path = cache_key.split("|", 1) if "|" in cache_key else (cache_key, "")
+                self.avd_list_cache[(sdk_root, emulator_path)] = items
+                self.avd_list_cache_time[(sdk_root, emulator_path)] = loaded_at
+
     def invalidate_avd_cache(self) -> None:
         self.avd_list_cache.clear()
         self.avd_list_cache_time.clear()
 
     def refresh_all(self, deep_validate: bool = False) -> None:
         self.set_sdk_root()
-        self.validate_environment(deep=deep_validate)
+        self.validate_environment(deep=deep_validate, force=deep_validate)
         self.save_config()
         if self.env_status and not self.env_status.needs_setup and self.env_status.can_list_avds:
+            if self.env_status_from_cache and not deep_validate and self._avd_list_cache_key() not in self.avd_list_cache:
+                self.avd_items = []
+                self.update_header_actions()
+                self.render_body()
+                self.page.update()
+                return
             self.refresh_avds(force_refresh=deep_validate)
         self.update_header_actions()
         self.render_body()
         self.page.update()
 
-    def validate_environment(self, deep: bool = False) -> None:
-        signature = (
-            self.sdk_root_field.value.strip(),
-            self.emulator_path_field.value.strip(),
-            self.avdmanager_path_field.value.strip(),
-            self.sdkmanager_path_field.value.strip(),
-        )
-        if self.env_status is not None and signature == self.last_validation_signature and (self.last_validation_deep or not deep):
+    def validate_environment(self, deep: bool = False, force: bool = False) -> None:
+        signature = self._environment_cache_signature()
+        if not force and self.env_status is not None and signature == self.last_validation_signature and (self.last_validation_deep or not deep):
             return
+
+        if not force and not deep:
+            cached_status = self._cached_environment_status()
+            if cached_status is not None:
+                self.env_status = cached_status
+                self.env_status_from_cache = True
+                self.last_validation_signature = signature
+                self.last_validation_deep = False
+                self.emulator_path_field.value = cached_status.emulator.path
+                self.avdmanager_path_field.value = cached_status.avdmanager.path
+                self.sdkmanager_path_field.value = cached_status.sdkmanager.path
+                if cached_status.is_ready:
+                    self.boot_status = "ready"
+                elif cached_status.needs_setup:
+                    self.boot_status = "needs_setup"
+                else:
+                    self.boot_status = "partial_ready"
+                return
 
         self.boot_status = "checking"
         self.page.update()
@@ -369,6 +472,7 @@ class FletAvdApp:
             sdkmanager_path=sdkmanager_path,
             deep=deep,
         )
+        self.env_status_from_cache = False
         self.last_validation_signature = signature
         self.last_validation_deep = deep
 
@@ -394,8 +498,7 @@ class FletAvdApp:
             return
         self.set_sdk_root()
         cache_key = self._avd_list_cache_key()
-        cache_time = self.avd_list_cache_time.get(cache_key, 0.0)
-        if not force_refresh and cache_key in self.avd_list_cache and (time.time() - cache_time) <= AVD_LIST_CACHE_TTL_SECONDS:
+        if not force_refresh and cache_key in self.avd_list_cache:
             self.avd_items = self.avd_list_cache[cache_key]
             self.render_body()
             return
@@ -408,6 +511,7 @@ class FletAvdApp:
         self.avd_items = avd_items
         self.avd_list_cache[cache_key] = avd_items
         self.avd_list_cache_time[cache_key] = time.time()
+        self.save_config()
         self.render_body()
 
     def render_body(self) -> None:
@@ -499,12 +603,14 @@ class FletAvdApp:
         self.avdmanager_path_field.value = ""
         self.sdkmanager_path_field.value = ""
         self.last_validation_signature = None
+        self.env_status = None
+        self.env_status_from_cache = False
         self.images_cache.clear()
         self.devices_cache.clear()
         self.images_cache_time.clear()
         self.devices_cache_time.clear()
         self.invalidate_avd_cache()
-        self.refresh_all()
+        self.refresh_all(deep_validate=True)
 
     def reset_configuration(self) -> None:
         self.config = {}
@@ -515,12 +621,14 @@ class FletAvdApp:
         self.sdkmanager_path_field.value = ""
         self.last_validation_signature = None
         self.last_validation_deep = False
+        self.env_status = None
+        self.env_status_from_cache = False
         self.images_cache.clear()
         self.devices_cache.clear()
         self.images_cache_time.clear()
         self.devices_cache_time.clear()
         self.invalidate_avd_cache()
-        self.refresh_all()
+        self.refresh_all(deep_validate=True)
 
     def save_config(self) -> None:
         serialized_images_cache: dict[str, dict[str, object]] = {}
@@ -545,6 +653,17 @@ class FletAvdApp:
                 ],
             }
 
+        serialized_avd_list_cache: dict[str, dict[str, object]] = {}
+        for (sdk_root, emulator_path), items in self.avd_list_cache.items():
+            serialized_avd_list_cache[f"{sdk_root}|{emulator_path}"] = {
+                "loaded_at": self.avd_list_cache_time.get((sdk_root, emulator_path), 0),
+                "items": self._serialize_avd_items(items),
+            }
+
+        environment_cache: dict[str, object] = {}
+        if self.env_status is not None:
+            environment_cache[self._environment_cache_signature()] = serialize_environment_status(self.env_status)
+
         data = {
             "sdk_root": self.sdk_root_field.value.strip(),
             "emulator_path": self.emulator_path_field.value.strip(),
@@ -554,6 +673,8 @@ class FletAvdApp:
             "last_device_id": self.config.get("last_device_id", ""),
             "images_cache": serialized_images_cache,
             "devices_cache": serialized_devices_cache,
+            "avd_list_cache": serialized_avd_list_cache,
+            "environment_cache": environment_cache,
             "log_expanded": self.log_expanded,
         }
         self.config = data
@@ -637,6 +758,11 @@ class FletAvdApp:
         show_edit_dialog(self, avd_name)
 
     def confirm_delete(self, avd_name: str) -> None:
+        running_avds = self.avd_service.running_avd_names(self.avd_service.derived_paths()["adb"])
+        if avd_name in running_avds:
+            self.show_snackbar(f"El emulador '{avd_name}' está en ejecución. Detenlo antes de eliminarlo.", error=True)
+            return
+
         async def remove_async(avd_to_delete: str) -> None:
             code, _output = await asyncio.to_thread(self.avd_service.delete_avd, avd_to_delete, self.avdmanager_path_field.value.strip())
             self.deleting_avd_names.discard(avd_to_delete)
@@ -682,18 +808,40 @@ class FletAvdApp:
         self.show_dialog(dialog)
 
     def launch_avd(self, avd_name: str) -> None:
-        if self.emulator_process and self.emulator_process.poll() is None:
-            self.show_snackbar("Ya hay un emulador iniciado desde esta app.", error=True)
-            return
-
         self.set_sdk_root()
         proc = self.avd_service.launch_emulator(avd_name, emulator_bin=self.emulator_path_field.value.strip())
         if proc is None:
             self.show_snackbar(f"No se pudo iniciar {avd_name}.", error=True)
             return
 
-        self.emulator_process = proc
+        self.emulator_processes[avd_name] = proc
         self.show_snackbar(f"Lanzando {avd_name}...")
+
+    def stop_avd(self, avd_name: str) -> None:
+        self.set_sdk_root()
+        self.show_snackbar(f"Deteniendo emulador {avd_name}...")
+
+        async def stop_task() -> None:
+            code, message = await asyncio.to_thread(
+                self.avd_service.stop_avd,
+                avd_name,
+                self.avd_service.derived_paths()["adb"]
+            )
+            # If ADB-based shutdown failed, but we have the process handle, force kill it
+            proc = self.emulator_processes.get(avd_name)
+            if code != 0 and proc and proc.poll() is None:
+                proc.kill()
+                code = 0
+                message = f"Se forzó el cierre de '{avd_name}'."
+
+            self.invalidate_avd_cache()
+            if code != 0:
+                self.show_snackbar(message, error=True)
+            else:
+                self.show_snackbar(message)
+            self.refresh_avds(force_refresh=True)
+
+        self.page.run_task(stop_task)
 
     def toggle_log(self, _event) -> None:
         self.log_expanded = not self.log_expanded
@@ -709,7 +857,7 @@ class FletAvdApp:
         self.page.update()
 
     def _detect_log_category(self, message: str) -> str:
-        if "[create-avd]" in message:
+        if "[create-avd]" in message or "[sdkmanager" in message:
             return "create"
         if "[delete-avd:" in message:
             return "delete"

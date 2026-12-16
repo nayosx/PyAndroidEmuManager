@@ -54,23 +54,38 @@ def build_avd_card(app: Any, item: AvdInfo, border_builder) -> ft.Control:
                 ),
                 ft.Row(
                     controls=[
-                        ft.FilledButton(
-                            "Lanzar",
-                            icon=ft.Icons.PLAY_ARROW_ROUNDED,
-                            on_click=lambda _e, avd=item.name: app.launch_avd(avd),
-                            disabled=is_deleting or item.is_running,
-                            style=ft.ButtonStyle(
-                                bgcolor="#2bb673",
-                                color="#ffffff",
-                                padding=18,
-                                shape=ft.RoundedRectangleBorder(radius=14),
-                            ),
+                        (
+                            ft.FilledButton(
+                                "Detener",
+                                icon=ft.Icons.STOP_ROUNDED,
+                                on_click=lambda _e, avd=item.name: app.stop_avd(avd),
+                                disabled=is_deleting,
+                                style=ft.ButtonStyle(
+                                    bgcolor="#cf4d4d",
+                                    color="#ffffff",
+                                    padding=18,
+                                    shape=ft.RoundedRectangleBorder(radius=14),
+                                ),
+                            )
+                            if item.is_running
+                            else ft.FilledButton(
+                                "Lanzar",
+                                icon=ft.Icons.PLAY_ARROW_ROUNDED,
+                                on_click=lambda _e, avd=item.name: app.launch_avd(avd),
+                                disabled=is_deleting,
+                                style=ft.ButtonStyle(
+                                    bgcolor="#2bb673",
+                                    color="#ffffff",
+                                    padding=18,
+                                    shape=ft.RoundedRectangleBorder(radius=14),
+                                ),
+                            )
                         ),
                         ft.OutlinedButton(
                             "Editar",
                             icon=ft.Icons.TUNE_ROUNDED,
                             on_click=lambda _e, avd=item.name: app.open_edit_dialog(avd),
-                            disabled=is_deleting,
+                            disabled=is_deleting or item.is_running,
                             style=ft.ButtonStyle(
                                 color="#e7edf8",
                                 side=ft.BorderSide(1, "#39485d"),
@@ -83,6 +98,7 @@ def build_avd_card(app: Any, item: AvdInfo, border_builder) -> ft.Control:
                                 "Eliminar",
                                 icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
                                 on_click=lambda _e, avd=item.name: app.confirm_delete(avd),
+                                disabled=item.is_running,
                                 style=ft.ButtonStyle(
                                     bgcolor="#cf4d4d",
                                     color="#ffffff",

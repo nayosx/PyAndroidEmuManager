@@ -74,6 +74,8 @@ class EmulatorManagerApp(tk.Tk):
         self.header_logo_image: tk.PhotoImage | None = None
         self.images_cache: dict[tuple[str, str], list[str]] = {}
         self.images_cache_time: dict[tuple[str, str], float] = {}
+        self.catalog_cache: dict[tuple[str, str], list[ImagePackageInfo]] = {}
+        self.catalog_cache_time: dict[tuple[str, str], float] = {}
         self.devices_cache: dict[tuple[str, str], list[DeviceInfo]] = {}
         self.devices_cache_time: dict[tuple[str, str], float] = {}
         self.avd_list_cache: dict[tuple[str, str], list[AvdInfo]] = {}
@@ -192,10 +194,44 @@ class EmulatorManagerApp(tk.Tk):
         elif status.is_ready or status.is_partial:
             count = len(avd_items)
             self._set_startup_ready(f"Entorno listo. {count} AVD(s) cargados.")
+            self._prefetch_options_in_background()
         else:
             self._set_startup_error(status.summary)
             self.show_feedback(status.summary, error=True)
         self._update_action_states()
+
+    def _prefetch_options_in_background(self) -> None:
+        if not self.env_status_ok:
+            return
+
+        def prefetch_worker() -> None:
+            try:
+                # Prefetch available images catalog
+                images_key = self._images_cache_key()
+                self.log_queue.put("[prefetch] Pre-cargando catálogo de imágenes disponibles...\n")
+                code_img, items, _ = self.avd_service.list_system_image_catalog(sdkmanager_bin=self.sdkmanager_bin_var.get().strip())
+                if code_img == 0:
+                    installed_only = sorted(item.package for item in items if item.installed)
+                    self.images_cache[images_key] = installed_only
+                    self.images_cache_time[images_key] = time.time()
+                    self.catalog_cache[images_key] = items
+                    self.catalog_cache_time[images_key] = time.time()
+                    self.log_queue.put(f"[prefetch] Catálogo de imágenes pre-cargado ({len(items)} en catálogo, {len(installed_only)} instaladas).\n")
+                    self.save_config()
+
+                # Prefetch available devices
+                devices_key = self._devices_cache_key()
+                self.log_queue.put("[prefetch] Pre-cargando lista de dispositivos disponibles...\n")
+                code_dev, devices, _ = self.avd_service.list_available_devices(avdmanager_bin=self.avdmanager_bin_var.get().strip())
+                if code_dev == 0:
+                    self.devices_cache[devices_key] = devices
+                    self.devices_cache_time[devices_key] = time.time()
+                    self.log_queue.put(f"[prefetch] Lista de dispositivos pre-cargada ({len(devices)} dispositivos).\n")
+                    self.save_config()
+            except Exception as e:
+                self.log_queue.put(f"[prefetch] Error al pre-cargar opciones: {e}\n")
+
+        threading.Thread(target=prefetch_worker, daemon=True).start()
 
     def _fail_initial_load(self, message: str) -> None:
         self.startup_in_progress = False
@@ -587,8 +623,6 @@ class EmulatorManagerApp(tk.Tk):
         self.avd_by_name = {}
 
     def _load_persisted_caches(self) -> None:
-        now = time.time()
-
         raw_images_cache = self.config.get("images_cache", {})
         if isinstance(raw_images_cache, dict):
             for cache_key, payload in raw_images_cache.items():
@@ -596,11 +630,37 @@ class EmulatorManagerApp(tk.Tk):
                     continue
                 loaded_at = float(payload.get("loaded_at", 0) or 0)
                 items = payload.get("items", [])
-                if now - loaded_at > self.CACHE_TTL_SECONDS or not isinstance(items, list):
+                if not isinstance(items, list):
                     continue
                 sdk_root, sdkmanager_path = cache_key.split("|", 1) if "|" in cache_key else (cache_key, "")
                 self.images_cache[(sdk_root, sdkmanager_path)] = [str(item) for item in items]
                 self.images_cache_time[(sdk_root, sdkmanager_path)] = loaded_at
+
+        raw_catalog_cache = self.config.get("catalog_cache", {})
+        if isinstance(raw_catalog_cache, dict):
+            for cache_key, payload in raw_catalog_cache.items():
+                if not isinstance(cache_key, str) or not isinstance(payload, dict):
+                    continue
+                loaded_at = float(payload.get("loaded_at", 0) or 0)
+                items = payload.get("items", [])
+                if not isinstance(items, list):
+                    continue
+                sdk_root, sdkmanager_path = cache_key.split("|", 1) if "|" in cache_key else (cache_key, "")
+                parsed_catalog: list[ImagePackageInfo] = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    parsed_catalog.append(
+                        ImagePackageInfo(
+                            package=str(item.get("package", "")),
+                            installed=bool(item.get("installed", False)),
+                            updatable=bool(item.get("updatable", False)),
+                            version=str(item.get("version")) if item.get("version") is not None else None,
+                            description=str(item.get("description")) if item.get("description") is not None else None,
+                        )
+                    )
+                self.catalog_cache[(sdk_root, sdkmanager_path)] = parsed_catalog
+                self.catalog_cache_time[(sdk_root, sdkmanager_path)] = loaded_at
 
         raw_devices_cache = self.config.get("devices_cache", {})
         if isinstance(raw_devices_cache, dict):
@@ -609,7 +669,7 @@ class EmulatorManagerApp(tk.Tk):
                     continue
                 loaded_at = float(payload.get("loaded_at", 0) or 0)
                 items = payload.get("items", [])
-                if now - loaded_at > self.CACHE_TTL_SECONDS or not isinstance(items, list):
+                if not isinstance(items, list):
                     continue
                 sdk_root, avdmanager_path = cache_key.split("|", 1) if "|" in cache_key else (cache_key, "")
                 parsed: list[DeviceInfo] = []
@@ -633,6 +693,22 @@ class EmulatorManagerApp(tk.Tk):
             serialized_images_cache[f"{sdk_root}|{sdkmanager_path}"] = {
                 "loaded_at": self.images_cache_time.get((sdk_root, sdkmanager_path), 0),
                 "items": items,
+            }
+
+        serialized_catalog_cache: dict[str, dict[str, object]] = {}
+        for (sdk_root, sdkmanager_path), items in self.catalog_cache.items():
+            serialized_catalog_cache[f"{sdk_root}|{sdkmanager_path}"] = {
+                "loaded_at": self.catalog_cache_time.get((sdk_root, sdkmanager_path), 0),
+                "items": [
+                    {
+                        "package": item.package,
+                        "installed": item.installed,
+                        "updatable": item.updatable,
+                        "version": item.version,
+                        "description": item.description,
+                    }
+                    for item in items
+                ],
             }
 
         serialized_devices_cache: dict[str, dict[str, object]] = {}
@@ -659,6 +735,7 @@ class EmulatorManagerApp(tk.Tk):
             "last_device_id": self.create_device_var.get().strip(),
             "log_expanded": bool(self.log_expanded),
             "images_cache": serialized_images_cache,
+            "catalog_cache": serialized_catalog_cache,
             "devices_cache": serialized_devices_cache,
         }
         self.config = data
@@ -735,8 +812,10 @@ class EmulatorManagerApp(tk.Tk):
         self.avdmanager_bin_var.set("")
         self.sdkmanager_bin_var.set("")
         self.images_cache.clear()
+        self.catalog_cache.clear()
         self.devices_cache.clear()
         self.images_cache_time.clear()
+        self.catalog_cache_time.clear()
         self.devices_cache_time.clear()
         self._invalidate_avd_cache()
         self._fill_derived_paths_if_empty()
@@ -754,8 +833,10 @@ class EmulatorManagerApp(tk.Tk):
         self.create_package_var.set(self.avd_service.default_image_package())
         self.create_device_var.set(self.avd_service.default_device_id())
         self.images_cache.clear()
+        self.catalog_cache.clear()
         self.devices_cache.clear()
         self.images_cache_time.clear()
+        self.catalog_cache_time.clear()
         self.devices_cache_time.clear()
         self._invalidate_avd_cache()
         self._fill_derived_paths_if_empty()
@@ -1333,19 +1414,29 @@ class EmulatorManagerApp(tk.Tk):
                 image_var.set("")
             update_hint()
 
-        def load_catalog() -> None:
+        def load_catalog(force_refresh: bool = False) -> None:
+            cache_key = self._images_cache_key()
+            if not force_refresh and cache_key in self.catalog_cache:
+                apply_catalog(self.catalog_cache[cache_key])
+                return
+
+            status_var.set("Cargando catálogo de imágenes...")
+            set_controls_enabled(False)
+
             def worker() -> None:
                 code, items, _output = self.avd_service.list_system_image_catalog(
                     sdkmanager_bin=self.sdkmanager_bin_var.get().strip()
                 )
                 if code != 0:
-                    self.after(0, lambda: status_var.set("No se pudo leer catálogo de imágenes. Revisa el log."))
+                    self.after(0, lambda: (status_var.set("No se pudo leer catálogo de imágenes. Revisa el log."), set_controls_enabled(True)))
                     return
                 installed_only = sorted(item.package for item in items if item.installed)
-                cache_key = self._images_cache_key()
                 self.images_cache[cache_key] = installed_only
                 self.images_cache_time[cache_key] = time.time()
-                self.after(0, lambda: apply_catalog(items))
+                self.catalog_cache[cache_key] = items
+                self.catalog_cache_time[cache_key] = time.time()
+                self.save_config()
+                self.after(0, lambda: (apply_catalog(items), set_controls_enabled(True), status_var.set("")))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1394,7 +1485,9 @@ class EmulatorManagerApp(tk.Tk):
                         status_var.set("Operación completada.")
                         self.images_cache.clear()
                         self.images_cache_time.clear()
-                        load_catalog()
+                        self.catalog_cache.clear()
+                        self.catalog_cache_time.clear()
+                        load_catalog(True)
                         self.show_feedback("Imágenes actualizadas.")
                         self._append_log(f"[sdkmanager-{kind}] Operación completada para {package}\n")
                     else:
@@ -1412,13 +1505,13 @@ class EmulatorManagerApp(tk.Tk):
             threading.Thread(target=worker, daemon=True).start()
 
         images_combo.bind("<<ComboboxSelected>>", lambda _e: update_hint())
-        refresh_button.configure(command=load_catalog)
+        refresh_button.configure(command=lambda: load_catalog(True))
         install_button.configure(command=lambda: run_image_op("install"))
         update_button.configure(command=lambda: run_image_op("update"))
         close_button.configure(command=handle_dialog_close)
         dialog.bind("<Escape>", handle_dialog_close)
         dialog.protocol("WM_DELETE_WINDOW", handle_dialog_close)
-        load_catalog()
+        load_catalog(False)
 
     def open_create_dialog(self) -> None:
         dialog = tk.Toplevel(self)
@@ -1643,7 +1736,7 @@ class EmulatorManagerApp(tk.Tk):
         image_var.trace_add("write", validate_create)
         device_var.trace_add("write", validate_create)
         validate_create()
-        load_images(True)
+        load_images(False)
         load_devices(False)
         name_entry.focus_set()
 

@@ -6,8 +6,20 @@ import queue
 import subprocess
 import threading
 from collections.abc import Callable
+from pathlib import Path
 
+from services.java_runtime import resolve_windows_java_home
 from services.sdk_paths import AndroidSdkPaths
+
+
+def hidden_subprocess_kwargs(new_process_group: bool = False) -> dict[str, int]:
+    if platform.system() != "Windows":
+        return {}
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if new_process_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return {"creationflags": flags}
 
 
 class StreamReader(threading.Thread):
@@ -36,14 +48,28 @@ class ProcessRunner:
     def __init__(self, sdk_root: str, output_queue: queue.Queue[str]):
         self.sdk_root = sdk_root
         self.output_queue = output_queue
+        self._last_java_runtime_detail = ""
 
     def set_sdk_root(self, sdk_root: str) -> None:
         self.sdk_root = sdk_root
+
+    @staticmethod
+    def _set_env_value(env: dict[str, str], key: str, value: str) -> None:
+        ProcessRunner._pop_env_value(env, key)
+        env[key] = value
+
+    @staticmethod
+    def _pop_env_value(env: dict[str, str], key: str) -> None:
+        key_lower = key.lower()
+        for env_key in list(env):
+            if env_key.lower() == key_lower:
+                env.pop(env_key, None)
 
     def build_env(self) -> dict[str, str]:
         env = os.environ.copy()
         sdk_root = self.sdk_root.strip()
         paths = AndroidSdkPaths(sdk_root)
+        java_status = resolve_windows_java_home(env, platform.system())
 
         env["ANDROID_SDK_ROOT"] = sdk_root
         env["ANDROID_HOME"] = sdk_root
@@ -54,8 +80,27 @@ class ProcessRunner:
             paths.cmdline_tools_dir(),
         ]
 
+        if java_status.java_home:
+            self._set_env_value(env, "JAVA_HOME", java_status.java_home)
+            prepend_paths.insert(0, str(Path(java_status.java_home) / "bin"))
+        elif java_status.source == "missing":
+            self._pop_env_value(env, "JAVA_HOME")
+
+        self._log_java_runtime_status(java_status.source, java_status.java_home, java_status.detail)
         env["PATH"] = os.pathsep.join(prepend_paths + [env.get("PATH", "")])
         return env
+
+    def _log_java_runtime_status(self, source: str, java_home: str | None, detail: str) -> None:
+        if source == "android-studio" and java_home:
+            message = f"[java] JAVA_HOME usando Android Studio JBR: {java_home}\n"
+        elif source == "missing":
+            message = f"[java] JAVA_HOME no configurado y Android Studio JBR no detectado. {detail}\n"
+        else:
+            return
+
+        if message != self._last_java_runtime_detail:
+            self.output_queue.put(message)
+            self._last_java_runtime_detail = message
 
     def run_sync(self, cmd: list[str], title: str) -> tuple[int, str]:
         try:
@@ -67,6 +112,7 @@ class ProcessRunner:
                 text=True,
                 check=False,
                 shell=False,
+                **hidden_subprocess_kwargs(),
             )
             output = (proc.stdout or "") + (proc.stderr or "")
             if output:
@@ -91,10 +137,6 @@ class ProcessRunner:
             if cwd:
                 self.output_queue.put(f"[{title}] cwd={cwd}\n")
 
-            creationflags = 0
-            if platform.system() == "Windows":
-                creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-
             proc = subprocess.Popen(
                 cmd,
                 env=self.build_env(),
@@ -105,7 +147,7 @@ class ProcessRunner:
                 text=True,
                 bufsize=1,
                 shell=False,
-                creationflags=creationflags,
+                **hidden_subprocess_kwargs(new_process_group=True),
             )
 
             if stdin_text is not None and proc.stdin:
@@ -114,7 +156,7 @@ class ProcessRunner:
                 proc.stdin.close()
 
             if proc.stdout:
-                StreamReader(proc.stdout, self.output_queue).start()
+                StreamReader(proc.stdout, self.output_queue, prefix=f"[{title}] ").start()
 
             def waiter() -> None:
                 code = proc.wait()

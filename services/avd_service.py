@@ -5,10 +5,10 @@ import platform
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from services.process_runner import ProcessRunner
+from services.process_runner import ProcessRunner, hidden_subprocess_kwargs
 from services.sdk_paths import AndroidSdkPaths
 
 
@@ -87,6 +87,83 @@ class EnvironmentStatus:
     summary: str
 
 
+def environment_cache_signature(
+    sdk_root: str,
+    emulator_path: str,
+    avdmanager_path: str,
+    sdkmanager_path: str,
+    os_name: str | None = None,
+) -> str:
+    return "|".join(
+        [
+            sdk_root.strip(),
+            emulator_path.strip(),
+            avdmanager_path.strip(),
+            sdkmanager_path.strip(),
+            (os_name or platform.system()).strip(),
+        ]
+    )
+
+
+def serialize_binary_status(status: BinaryStatus) -> dict[str, object]:
+    return asdict(status)
+
+
+def deserialize_binary_status(data: object) -> BinaryStatus | None:
+    if not isinstance(data, dict):
+        return None
+    try:
+        return BinaryStatus(
+            label=str(data["label"]),
+            path=str(data["path"]),
+            exists=bool(data["exists"]),
+            executable=bool(data["executable"]),
+            usable=bool(data["usable"]),
+            detail=str(data["detail"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def serialize_environment_status(status: EnvironmentStatus) -> dict[str, object]:
+    data = asdict(status)
+    data["emulator"] = serialize_binary_status(status.emulator)
+    data["avdmanager"] = serialize_binary_status(status.avdmanager)
+    data["sdkmanager"] = serialize_binary_status(status.sdkmanager)
+    return data
+
+
+def deserialize_environment_status(data: object) -> EnvironmentStatus | None:
+    if not isinstance(data, dict):
+        return None
+    emulator = deserialize_binary_status(data.get("emulator"))
+    avdmanager = deserialize_binary_status(data.get("avdmanager"))
+    sdkmanager = deserialize_binary_status(data.get("sdkmanager"))
+    if not emulator or not avdmanager or not sdkmanager:
+        return None
+    try:
+        return EnvironmentStatus(
+            sdk_root=str(data["sdk_root"]),
+            os_name=str(data["os_name"]),
+            emulator=emulator,
+            avdmanager=avdmanager,
+            sdkmanager=sdkmanager,
+            can_list_avds=bool(data["can_list_avds"]),
+            can_launch=bool(data["can_launch"]),
+            can_create=bool(data["can_create"]),
+            can_edit=bool(data["can_edit"]),
+            can_delete=bool(data["can_delete"]),
+            can_list_images=bool(data["can_list_images"]),
+            can_list_devices=bool(data["can_list_devices"]),
+            is_ready=bool(data["is_ready"]),
+            needs_setup=bool(data["needs_setup"]),
+            is_partial=bool(data["is_partial"]),
+            summary=str(data["summary"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class AvdService:
     def __init__(self, runner: ProcessRunner):
         self.runner = runner
@@ -132,7 +209,15 @@ class AvdService:
         env["ANDROID_HOME"] = sdk_root
 
         try:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, shell=False)
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                shell=False,
+                **hidden_subprocess_kwargs(),
+            )
             usable = proc.returncode == 0
             detail = "OK" if usable else f"exit={proc.returncode}"
             return BinaryStatus(label=label, path=str(candidate), exists=True, executable=True, usable=usable, detail=detail)
@@ -289,18 +374,19 @@ class AvdService:
                 text=True,
                 check=False,
                 shell=False,
+                **hidden_subprocess_kwargs(),
             )
             return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
         except Exception:
             return 1, ""
 
-    def running_avd_names(self, adb_bin: str | None = None) -> set[str]:
+    def running_avd_serials(self, adb_bin: str | None = None) -> dict[str, str]:
         adb_bin = (adb_bin or self.derived_paths()["adb"]).strip()
         code, output = self._run_quiet([adb_bin, "devices"])
         if code != 0:
-            return set()
+            return {}
 
-        running: set[str] = set()
+        avd_to_serial: dict[str, str] = {}
         serials: list[str] = []
         for raw_line in output.splitlines():
             line = raw_line.strip()
@@ -311,13 +397,40 @@ class AvdService:
                 serials.append(parts[0])
 
         for serial in serials:
-            code, avd_output = self._run_quiet([adb_bin, "-s", serial, "emu", "avd", "name"])
-            if code != 0:
-                continue
-            avd_name = avd_output.strip()
-            if avd_name:
-                running.add(avd_name)
-        return running
+            resolved = False
+            for prop in ["ro.boot.qemu.avd_name", "ro.kernel.qemu.avd_name"]:
+                code, avd_output = self._run_quiet([adb_bin, "-s", serial, "shell", "getprop", prop])
+                avd_name = avd_output.strip()
+                if code == 0 and avd_name:
+                    avd_to_serial[avd_name] = serial
+                    resolved = True
+                    break
+            if not resolved:
+                code, avd_output = self._run_quiet([adb_bin, "-s", serial, "emu", "avd", "name"])
+                avd_name = avd_output.strip()
+                if code == 0 and avd_name:
+                    avd_to_serial[avd_name] = serial
+        return avd_to_serial
+
+    def running_avd_names(self, adb_bin: str | None = None) -> set[str]:
+        return set(self.running_avd_serials(adb_bin).keys())
+
+    def stop_avd(self, avd_name: str, adb_bin: str | None = None) -> tuple[int, str]:
+        adb_bin = (adb_bin or self.derived_paths()["adb"]).strip()
+        serials_map = self.running_avd_serials(adb_bin)
+        serial = serials_map.get(avd_name)
+        if not serial:
+            return 1, f"El emulador '{avd_name}' no parece estar en ejecución."
+
+        code, output = self._run_quiet([adb_bin, "-s", serial, "emu", "kill"])
+        if code == 0:
+            return 0, f"Se detuvo '{avd_name}' correctamente usando emu kill."
+
+        code, output = self._run_quiet([adb_bin, "-s", serial, "shell", "reboot", "-p"])
+        if code == 0:
+            return 0, f"Se detuvo '{avd_name}' correctamente usando reboot -p."
+
+        return 1, f"No se pudo detener el emulador. Salida: {output}"
 
     def read_avd_metadata(self, config_path: Path) -> dict[str, str]:
         config = self.read_kv_file(config_path)
@@ -505,6 +618,10 @@ class AvdService:
         emulator_bin = (emulator_bin or self.derived_paths()["emulator"]).strip()
         emulator_dir = str(Path(emulator_bin).resolve().parent)
         cmd = [emulator_bin, "-avd", avd_name]
+        adb_bin = self.derived_paths()["adb"]
+
+        if platform.system() == "Windows":
+            cmd.extend(["-adb-path", adb_bin])
 
         if wipe_data:
             cmd.append("-wipe-data")
@@ -646,6 +763,7 @@ class AvdService:
                 text=True,
                 bufsize=1,
                 shell=False,
+                **hidden_subprocess_kwargs(),
             )
 
             if stdin_text is not None and proc.stdin:

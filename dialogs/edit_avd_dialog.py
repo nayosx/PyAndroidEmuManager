@@ -11,13 +11,46 @@ def open_edit_dialog(app: Any, avd_name: str) -> None:
         app.show_snackbar(f"No se encontró config.ini para {avd_name}.", error=True)
         return
 
-    ram_field = ft.TextField(label="RAM (MB)", value=config.get("hw.ramSize", "2048"))
-    heap_field = ft.TextField(label="VM Heap (MB)", value=config.get("vm.heapSize", "256"))
-    partition_field = ft.TextField(label="Data partition", value=config.get("disk.dataPartition.size", "2G"))
+    ram_field = ft.TextField(
+        label="RAM (MB)",
+        value=config.get("hw.ramSize", "2048"),
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
+    )
+    heap_field = ft.TextField(
+        label="VM Heap (MB)",
+        value=config.get("vm.heapSize", "256"),
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
+    )
+    partition_field = ft.TextField(
+        label="Data partition",
+        value=config.get("disk.dataPartition.size", "2G"),
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
+    )
     frame_dropdown = ft.Dropdown(
         label="Show device frame",
         value=config.get("showDeviceFrame", "yes"),
         options=[ft.dropdown.Option("yes"), ft.dropdown.Option("no")],
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
     )
     status_text = ft.Text("", color="#ef9090")
     initial_values = {
@@ -79,8 +112,20 @@ def open_edit_dialog(app: Any, avd_name: str) -> None:
             ),
         ),
         actions=[
-            ft.TextButton("Cancelar", on_click=lambda _e: app.close_dialog(dialog)),
-            ft.FilledButton("Guardar", on_click=save),
+            ft.TextButton(
+                "Cancelar",
+                on_click=lambda _e: app.close_dialog(dialog),
+                style=ft.ButtonStyle(color="#8ea2bf"),
+            ),
+            ft.FilledButton(
+                "Guardar",
+                on_click=save,
+                style=ft.ButtonStyle(
+                    bgcolor="#3478f6",
+                    color="#ffffff",
+                    shape=ft.RoundedRectangleBorder(radius=12),
+                ),
+            ),
         ],
         actions_alignment=ft.MainAxisAlignment.END,
     )

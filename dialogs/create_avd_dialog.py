@@ -10,9 +10,30 @@ from services.avd_service import DeviceInfo
 
 
 def open_create_dialog(app: Any, _event) -> None:
-    name_field = ft.TextField(label="Nombre", autofocus=True)
-    force_checkbox = ft.Checkbox(label="Sobrescribir si existe", value=False)
-    create_button = ft.FilledButton("Crear", disabled=True)
+    name_field = ft.TextField(
+        label="Nombre",
+        autofocus=True,
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
+    )
+    force_checkbox = ft.Checkbox(
+        label="Sobrescribir si existe",
+        value=False,
+        label_style=ft.TextStyle(color="#dbe8ff"),
+    )
+    create_button = ft.FilledButton(
+        "Crear",
+        disabled=True,
+        style=ft.ButtonStyle(
+            bgcolor="#3478f6",
+            color="#ffffff",
+            shape=ft.RoundedRectangleBorder(radius=12),
+        ),
+    )
     duplicate_name_text = ft.Text("", color="#f0a54a", size=12)
     refresh_images_button = ft.IconButton(icon=ft.Icons.REFRESH_ROUNDED, tooltip="Recargar imágenes desde sdkmanager")
     refresh_devices_button = ft.IconButton(icon=ft.Icons.REFRESH_ROUNDED, tooltip="Recargar devices desde avdmanager")
@@ -21,6 +42,12 @@ def open_create_dialog(app: Any, _event) -> None:
         options=[],
         hint_text="Cargando imágenes disponibles...",
         disabled=True,
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
     )
     device_dropdown = ft.Dropdown(
         label="Device disponible",
@@ -28,6 +55,12 @@ def open_create_dialog(app: Any, _event) -> None:
         hint_text="Cargando devices disponibles",
         on_select=app._apply_selected_device,
         disabled=True,
+        border_radius=12,
+        border_color="#304055",
+        bgcolor="#151b24",
+        color="#f5f7fb",
+        focused_border_color="#4f8cff",
+        label_style=ft.TextStyle(color="#8ea2bf"),
     )
     loading_text = ft.Text("", color="#dbe8ff", size=13)
     loading_row = ft.Container(
@@ -76,16 +109,26 @@ def open_create_dialog(app: Any, _event) -> None:
         return bool(name_field.value.strip()) and name_field.value.strip() in existing_avd_names
 
     def refresh_create_enabled(_event=None) -> None:
+        import re
         duplicate = is_duplicate_name()
-        if duplicate and not force_checkbox.value:
+        name_val = name_field.value.strip()
+        invalid_name = bool(name_val) and not re.match(r"^[a-zA-Z0-9_\-.]+$", name_val)
+
+        if invalid_name:
+            duplicate_name_text.value = "El nombre solo puede contener letras, números, guiones, puntos y guiones bajos."
+            duplicate_name_text.color = "#ef9090"
+        elif duplicate and not force_checkbox.value:
             duplicate_name_text.value = "Ya existe un AVD con ese nombre. Activa 'Sobrescribir si existe' para continuar."
+            duplicate_name_text.color = "#f0a54a"
         elif duplicate and force_checkbox.value:
             duplicate_name_text.value = "El nombre ya existe; se intentará sobrescribir."
+            duplicate_name_text.color = "#f0a54a"
         else:
             duplicate_name_text.value = ""
 
         can_create = (
-            bool(name_field.value.strip())
+            bool(name_val)
+            and not invalid_name
             and bool((images_dropdown.value or "").strip())
             and bool((device_dropdown.value or "").strip())
             and not creating_state["active"]
@@ -219,6 +262,11 @@ def open_create_dialog(app: Any, _event) -> None:
             status_text.value = "Completa nombre, package y device."
             app.page.update()
             return
+        import re
+        if not re.match(r"^[a-zA-Z0-9_\-.]+$", name):
+            status_text.value = "El nombre solo puede contener letras, números, guiones, puntos y guiones bajos."
+            app.page.update()
+            return
         if name in existing_avd_names and not force_checkbox.value:
             status_text.value = "Ese AVD ya existe. Marca 'Sobrescribir si existe' o usa otro nombre."
             app.page.update()
@@ -294,7 +342,11 @@ def open_create_dialog(app: Any, _event) -> None:
             ),
         ),
         actions=[
-            ft.TextButton("Cancelar", on_click=lambda _e: app.close_dialog(dialog)),
+            ft.TextButton(
+                "Cancelar",
+                on_click=lambda _e: app.close_dialog(dialog),
+                style=ft.ButtonStyle(color="#8ea2bf"),
+            ),
             create_button,
         ],
         actions_alignment=ft.MainAxisAlignment.END,
